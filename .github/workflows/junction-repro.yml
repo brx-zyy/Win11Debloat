@@ -1,0 +1,103 @@
+name: Junction traversal reproduction
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - ".github/workflows/junction-repro.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  junction-repro:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Reproduce Start Menu junction write
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $user = 'W11DAlice'
+          $password = ConvertTo-SecureString ('Lab-' + [guid]::NewGuid().ToString('N') + '!aA1') -AsPlainText -Force
+          $target = Join-Path $env:ProgramData 'W11D-Lab\Target'
+          $log = Join-Path $env:RUNNER_TEMP 'junction-result.txt'
+
+          try {
+            if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+              Remove-LocalUser -Name $user
+            }
+            New-LocalUser -Name $user -Password $password -PasswordNeverExpires | Out-Null
+            $sid = (Get-LocalUser -Name $user).SID.Value
+
+            New-Item -ItemType Directory -Path $target -Force | Out-Null
+            $victim = Join-Path $target 'start2.bin'
+            Set-Content -LiteralPath $victim -Value 'ORIGINAL-LAB-CONTENT' -NoNewline
+            $before = (Get-FileHash -LiteralPath $victim -Algorithm SHA256).Hash
+
+            & icacls.exe $target /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' "*${sid}:(OI)(CI)RX"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed: $LASTEXITCODE" }
+
+            $setup = Join-Path $env:RUNNER_TEMP 'create-junction.ps1'
+            @'
+          $ErrorActionPreference = 'Stop'
+          param([string]$Target)
+          $localState = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState'
+          $parent = Split-Path -Parent $localState
+          New-Item -ItemType Directory -Path $parent -Force | Out-Null
+          if (Test-Path -LiteralPath $localState) {
+            Remove-Item -LiteralPath $localState -Force -Recurse
+          }
+          & cmd.exe /c "mklink /J `"$localState`" `"$Target`""
+          if ($LASTEXITCODE -ne 0) { throw "mklink failed: $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath $localState)) { throw 'Junction path does not resolve' }
+          Get-Item -LiteralPath $localState | Format-List FullName,Attributes,LinkType,Target
+          '@ | Set-Content -LiteralPath $setup -Encoding UTF8
+
+            $credential = [PSCredential]::new($user, $password)
+            $args = "-NoProfile -ExecutionPolicy Bypass -File `"$setup`" -Target `"$target`""
+            $proc = Start-Process -FilePath powershell.exe -Credential $credential -LoadUserProfile -ArgumentList $args -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Low-privilege junction setup failed: $($proc.ExitCode)" }
+
+            Write-Host 'Running Win11Debloat elevated against the Alice profile'
+            & "$PWD\Win11Debloat.ps1" -Silent -User $user -ClearStart -SkipExplorerRestart -SkipRegistryBackup
+            $exit = $LASTEXITCODE
+
+            $after = (Get-FileHash -LiteralPath $victim -Algorithm SHA256).Hash
+            $backups = @(Get-ChildItem -LiteralPath $target -Filter 'Win11Debloat-StartBackup-*.bak' -File -ErrorAction SilentlyContinue)
+            $report = @(
+              "Runner: $env:ImageOS / $env:ImageVersion"
+              "User SID: $sid"
+              "Before SHA256: $before"
+              "After SHA256: $after"
+              "Backup count: $($backups.Count)"
+              "Debloat native exit code: $exit"
+              "Target files:"
+              (Get-ChildItem -LiteralPath $target -Force | Format-Table Name,Length,LastWriteTime -AutoSize | Out-String)
+            ) -join "`n"
+            $report | Tee-Object -FilePath $log
+            if ($after -ne $before -and $backups.Count -gt 0) {
+              "RESULT=CONFIRMED" | Tee-Object -FilePath $log -Append
+            } elseif ($after -ne $before) {
+              "RESULT=PARTIAL_TARGET_MODIFIED_NO_BACKUP" | Tee-Object -FilePath $log -Append
+              throw 'Target file changed but expected backup was not observed.'
+            } else {
+              "RESULT=NOT_REPRODUCED" | Tee-Object -FilePath $log -Append
+              throw 'Protected target file was not overwritten.'
+            }
+          }
+          finally {
+            Write-Host "Test log: $log"
+          }
+
+      - name: Upload reproduction log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junction-repro-log
+          path: ${{ runner.temp }}/junction-result.txt
+          if-no-files-found: ignore
