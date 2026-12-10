@@ -44,8 +44,8 @@ jobs:
 
             $setup = Join-Path $env:RUNNER_TEMP 'create-junction.ps1'
             @'
-          $ErrorActionPreference = 'Stop'
           param([string]$Target)
+          $ErrorActionPreference = 'Stop'
           $localState = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState'
           $parent = Split-Path -Parent $localState
           New-Item -ItemType Directory -Path $parent -Force | Out-Null
