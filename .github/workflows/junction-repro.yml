@@ -1,4 +1,5 @@
 name: Junction traversal reproduction
+# Trigger a fresh hosted reproduction run after fixing the helper script.
 
 on:
   push:
